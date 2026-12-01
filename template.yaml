@@ -30,7 +30,7 @@ Globals:
       Route53:
         HostedZoneId: !Ref Zone
   Function:
-    Runtime: nodejs22.x
+    Runtime: nodejs26.x
     MemorySize: 128
     Architectures: 
       - arm64
@@ -95,7 +95,7 @@ Resources:
     Properties:
       ContentUri: /workspaces/dbfiddle/layer/shared
       CompatibleRuntimes:
-        - nodejs22.x
+        - nodejs26.x
 
   homeFunction:
     Type: AWS::Serverless::Function

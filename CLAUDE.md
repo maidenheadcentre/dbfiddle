@@ -298,9 +298,7 @@ cap.
   for registrations that are more than one insert — never add new ones. A language is a
   `language` row plus a `speaks` row per version, inserted once that version's engine runs it.
 
-Adding a version under an existing engine code is much cheaper than a new engine code:
-`engine_default` is a column on `engine`, not `version`, so a new version shares the existing
-default fiddle.
+Adding a version under an existing engine code is much cheaper than a new engine code.
 
 Registration needs no ssh into the devcontainer — `.devcontainer/.env` works as a docker
 `--env-file`, so any container with `postgresql-client` can use it. Pass the password through

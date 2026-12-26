@@ -1,0 +1,48 @@
+AWSTemplateFormatVersion: 2010-09-09
+Resources:
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: dlm.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole
+  Policy:
+    Type: AWS::DLM::LifecyclePolicy
+    Properties:
+      Description: "fiddle snapshots"
+      State: ENABLED
+      ExecutionRoleArn: !GetAtt [ Role, Arn ]
+      PolicyDetails:
+        PolicyType: EBS_SNAPSHOT_MANAGEMENT
+        ResourceTypes:
+          - INSTANCE
+        TargetTags:
+          - Key: Name
+            Value: fiddle
+        Schedules:
+          - Name: nightly
+            CreateRule:
+              Interval: 24
+              IntervalUnit: HOURS
+              Times:
+                - "02:00"
+            # a count, not an age: if snapshots stop being taken, the old ones are kept
+            RetainRule:
+              Count: 30
+            TagsToAdd:
+              - Key: Name
+                Value: fiddle-nightly
+          - Name: monthly
+            CreateRule:
+              CronExpression: "cron(0 3 1 * ? *)"
+            RetainRule:
+              Count: 12
+            TagsToAdd:
+              - Key: Name
+                Value: fiddle-monthly

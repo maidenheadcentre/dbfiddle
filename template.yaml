@@ -23,7 +23,7 @@ Globals:
   HttpApi:
     AccessLogSettings:
       DestinationArn: !Sub '${Log}${Environment}'
-      Format: '{ "requestId":"$context.requestId", "ip": "$context.identity.sourceIp", "requestTime":"$context.requestTime", "httpMethod":"$context.httpMethod","routeKey":"$context.routeKey", "status":"$context.status","protocol":"$context.protocol", "responseLength":"$context.responseLength", "ua":"$context.identity.userAgent", "error.message":"$context.error.message", "integration.error":"$context.integration.error" }'
+      Format: '{ "requestId":"$context.requestId", "ip": "$context.identity.sourceIp", "requestTime":"$context.requestTime", "httpMethod":"$context.httpMethod","routeKey":"$context.routeKey", "path":"$context.path", "status":"$context.status","protocol":"$context.protocol", "responseLength":"$context.responseLength", "ua":"$context.identity.userAgent", "error.message":"$context.error.message", "integration.error":"$context.integration.error" }'
     Domain:
       DomainName: !Sub '${Domain}'
       CertificateArn: !Ref Certificate

@@ -748,7 +748,7 @@ echo "FIDDLE-DB-RC=$?" > /dev/console
   -Q "alter database current set allow_snapshot_isolation on; create master key encryption by password = 'Password1';" > /dev/console 2>&1
 echo "FIDDLE-DB-STATE-RC=$?" > /dev/console
 # sa's password becomes `fiddle`, short enough for a python batch's own connection string.
-# The policy refuses it, hence check_policy off; the rest of the family keeps the long one.
+# The policy refuses it, hence check_policy off; the older versions keep the long one.
 /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P Fiddle2b3E4f5A6b7c8D -C -b -Q "alter login sa with password = 'fiddle', check_policy = off" > /dev/console 2>&1
 echo "FIDDLE-SA-RC=$?" > /dev/console
 sync

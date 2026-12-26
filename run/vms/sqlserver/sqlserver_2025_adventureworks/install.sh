@@ -323,23 +323,26 @@ EOF
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using System.Xml;
 using Microsoft.Data.SqlClient;
 using Microsoft.SqlServer.Types;
 
 class Fiddle
 {
-    const string SaConnection = "Initial Catalog=master;Server=localhost;Encrypt=False;User Id=sa;Password=Fiddle2b3E4f5A6b7c8D";
+    // sa's password is `fiddle` from the init boot on; setup's long one no longer works
+    const string SaConnection = "Initial Catalog=master;Server=localhost;Encrypt=False;User Id=sa;Password=fiddle";
     const string SampleDb = "AdventureWorks";
     // Type System Version=SQL Server 2008 decides how several types reach the reader: it
     // changes results, not just the connection.
-    const string FiddleConnection = "Initial Catalog=" + SampleDb + ";Server=localhost;Encrypt=False;Type System Version=SQL Server 2008;Pooling=False;User Id=sa;Password=Fiddle2b3E4f5A6b7c8D";
+    const string FiddleConnection = "Initial Catalog=" + SampleDb + ";Server=localhost;Encrypt=False;Type System Version=SQL Server 2008;Pooling=False;User Id=sa;Password=fiddle";
 
     static readonly string[] NumericTypes = { "int", "bigint", "smallint", "tinyint", "float", "real", "decimal", "numeric", "money", "smallmoney" };
     static readonly string[] BinaryTypes = { "varbinary", "binary", "image", "timestamp" };
@@ -393,7 +396,20 @@ class Fiddle
             catch { Environment.Exit(1); }
         }
 
-        var queries = JsonSerializer.Deserialize<List<string>>(File.ReadAllText("/tmp/batches.json"));
+        var queries = new List<(string text, string lang)>();
+        foreach (var e in JsonSerializer.Deserialize<List<JsonElement>>(File.ReadAllText("/tmp/batches.json")))
+        {
+            if (e.ValueKind == JsonValueKind.String)
+                queries.Add((e.GetString(), ""));
+            else if (e.ValueKind == JsonValueKind.Array && e.GetArrayLength() == 2 && e[0].ValueKind == JsonValueKind.String && e[1].ValueKind == JsonValueKind.String)
+                queries.Add((e[0].GetString(), e[1].GetString()));
+            else
+                throw new JsonException("a batch is a string or [text, language]");
+        }
+
+        // one budget across all language batches, inside run.sh's 20s: a hung language batch
+        // must still leave time to return a body
+        long deadline = Environment.TickCount64 + 15000;
 
         var ret = new List<string>();
 
@@ -411,9 +427,14 @@ class Fiddle
         command.CommandText = "select rand(checksum(newid()))";
         command.ExecuteNonQuery();
 
-        foreach (string query in queries)
+        foreach (var (query, lang) in queries)
         {
             var markdown = new StringBuilder();
+            if (lang != "")
+            {
+                ret.Add(LangBatch(query, lang, ret.Count, deadline));
+                continue;
+            }
             SqlDataReader reader = null;
             try
             {
@@ -544,6 +565,96 @@ class Fiddle
         }
         return reader[i].ToString();
     }
+
+    // the recipe gates on these exact paths: a wrong one fails every batch in that language
+    // and no SQL test notices
+    const string Python = "/usr/bin/python3";
+    const string Sqlcmd = "/usr/local/bin/sqlcmd";
+    const int Cap = 4 << 20;
+
+    // the script's path goes last. The logon is the runner's, never the batch's
+    static readonly Dictionary<string, (string ext, string[] argv)> Langs = new()
+    {
+        ["python"] = (".py", new[] { Python }),
+        ["sqlcmd"] = (".sql", new[] { Sqlcmd, "-S", "localhost", "-U", "sa", "-d", SampleDb, "-i" }),
+    };
+
+    // stdout gets a plain fence: Backtick's blockquote is the shape for status and error only
+    static string FencePlain(string m)
+    {
+        int longest = 0, current = 0;
+        foreach (char c in m) { if (c == '`') { current++; if (current > longest) longest = current; } else current = 0; }
+        string fence = new string('`', Math.Max(3, longest + 1));
+        return fence + "\n" + m + (m.EndsWith("\n") ? "" : "\n") + fence + "\n\n";
+    }
+
+    static string LangBatch(string text, string lang, int idx, long deadline)
+    {
+        if (!Langs.TryGetValue(lang, out var interp))
+            return Backtick("unknown language: " + lang, "error");
+        if (Environment.TickCount64 >= deadline)
+            return Backtick("not run: an earlier batch used the runner's time budget", "error");
+        var markdown = new StringBuilder();
+        try
+        {
+            bool killed = RunLangBatch(text, idx, interp, deadline, out string so, out string se, out int status);
+            if (so != "") markdown.Append(FencePlain(so));
+            if (se != "") markdown.Append(Backtick(se.TrimEnd('\n'), "error"));
+            if (killed) markdown.Append(Backtick("batch did not finish within the runner's time budget", "error"));
+            else if (status != 0 && se == "") markdown.Append(Backtick("exited with status " + status, "error"));
+        }
+        catch (Exception ex)
+        {
+            markdown.Append(Backtick(ex.Message + "\n" + ex.StackTrace, "error"));
+        }
+        return markdown.ToString();
+    }
+
+    // a file, not stdin: python names it in a traceback, so the error says which batch it was
+    static bool RunLangBatch(string text, int idx, (string ext, string[] argv) interp, long deadline, out string so, out string se, out int status)
+    {
+        string path = "/tmp/batch" + (idx + 1) + interp.ext;
+        File.WriteAllText(path, text);
+        var psi = new ProcessStartInfo(interp.argv[0], interp.argv.Skip(1).Append(path))
+        {
+            WorkingDirectory = "/tmp",
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        // the service has no HOME, and sqlcmd says so on stdout
+        psi.Environment["HOME"] = "/root";
+        psi.Environment["SQLCMDPASSWORD"] = "fiddle";
+        using var p = Process.Start(psi);
+        // closed at once, so a batch that reads stdin gets EOF rather than the deadline
+        p.StandardInput.Close();
+        var oms = new MemoryStream();
+        var ems = new MemoryStream();
+        var tasks = new[] { Capture(p.StandardOutput.BaseStream, oms), Capture(p.StandardError.BaseStream, ems) };
+        // wait for EOF on both pipes, not for the exit: a descendant the batch left behind
+        // holds them open past its parent
+        bool killed = !Task.WaitAll(tasks, (int)Math.Max(0, deadline - Environment.TickCount64));
+        if (killed)
+        {
+            try { p.Kill(true); } catch { }
+            Task.WaitAll(tasks, 1000);
+        }
+        p.WaitForExit();
+        lock (oms) so = Encoding.UTF8.GetString(oms.ToArray());
+        lock (ems) se = Encoding.UTF8.GetString(ems.ToArray());
+        status = p.ExitCode;
+        return killed;
+    }
+
+    // one thread per pipe: a child that fills both would deadlock a sequential read
+    static Task Capture(Stream s, MemoryStream ms) => Task.Run(() =>
+    {
+        var buf = new byte[65536];
+        int k;
+        while ((k = s.Read(buf, 0, buf.Length)) > 0)
+            lock (ms) if (ms.Length < Cap) ms.Write(buf, 0, (int)Math.Min(k, Cap - ms.Length));
+    });
 }
 EOF
 
@@ -552,6 +663,13 @@ FROM ubuntu:22.04 AS build
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y dotnet-sdk-8.0
 COPY fiddle.csproj fiddle.cs /src/
 RUN cd /src && dotnet publish -c Release -o /app
+
+# go-sqlcmd is not in Microsoft's apt repos: take the latest release by its tag
+FROM ubuntu:22.04 AS sqlcmd
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl bzip2
+RUN tag=$(curl -fsSL https://api.github.com/repos/microsoft/go-sqlcmd/releases/latest | grep '"tag_name"' | cut -d'"' -f4) \
+ && test -n "$tag" \
+ && curl -fsSL https://github.com/microsoft/go-sqlcmd/releases/download/$tag/sqlcmd-linux-amd64.tar.bz2 | tar xj -C /usr/local/bin sqlcmd
 
 FROM ubuntu:22.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
@@ -563,6 +681,13 @@ RUN curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor
  && sed -i 's|\[arch=amd64,arm64,armhf\]|[arch=amd64,arm64,armhf signed-by=/usr/share/keyrings/microsoft-prod.gpg]|' /etc/apt/sources.list.d/*.list
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y mssql-server dotnet-runtime-8.0 \
  && ACCEPT_EULA=Y DEBIAN_FRONTEND=noninteractive apt-get install -y mssql-tools18 unixodbc
+RUN DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-pip \
+ && pip install --no-cache-dir pyodbc \
+ && apt-get purge -y python3-pip && apt-get autoremove -y
+COPY --from=sqlcmd /usr/local/bin/sqlcmd /usr/local/bin/sqlcmd
+# Encrypt=no: driver 18 defaults to yes and rejects the instance's self-signed certificate
+RUN printf '[fiddle]\nDriver=ODBC Driver 18 for SQL Server\nServer=localhost\nDatabase=AdventureWorks\nEncrypt=no\n' > /etc/odbc.ini
+RUN python3 -c 'import pyodbc; assert "ODBC Driver 18 for SQL Server" in pyodbc.drivers(), pyodbc.drivers(); assert pyodbc.dataSources().get("fiddle") == "ODBC Driver 18 for SQL Server", pyodbc.dataSources()'
 COPY --from=build /app /opt/fiddle-app
 RUN echo '[Service]' > /etc/systemd/system/fiddle.service \
   && echo 'ExecStart=/fiddle.sh' >> /etc/systemd/system/fiddle.service \
@@ -583,6 +708,7 @@ EOF
 
 # per-engine tag: concurrent builds on cumbria2 must never share one
 docker build -t dummy_sqlserver_2025_adventureworks /mnt/fire/sqlserver_2025_adventureworks/build
+# room for the load; what it leaves is copied to an image of the right size below
 dd if=/dev/zero bs=1M count=8192 > /mnt/fire/sqlserver_2025_adventureworks/rootfs.ext4
 mkfs.ext4 -m 0 /mnt/fire/sqlserver_2025_adventureworks/rootfs.ext4
 mount -o loop /mnt/fire/sqlserver_2025_adventureworks/rootfs.ext4 /mnt/fire/sqlserver_2025_adventureworks/mnt
@@ -598,6 +724,10 @@ cp /mnt/fire/sqlserver_2025_adventureworks/vsock /mnt/fire/sqlserver_2025_advent
 chmod 755 /mnt/fire/sqlserver_2025_adventureworks/mnt/vsock
 cp /mnt/fire/sqlserver_2025_adventureworks/reseedrng /mnt/fire/sqlserver_2025_adventureworks/mnt/reseedrng
 chmod 755 /mnt/fire/sqlserver_2025_adventureworks/mnt/reseedrng
+
+# fiddle.cs execs this exact path: a wrong one fails every python batch and no SQL test notices
+chroot /mnt/fire/sqlserver_2025_adventureworks/mnt /usr/bin/python3 -c 'import pyodbc' || { echo "ABORT: the rootfs has no working python3 + pyodbc"; exit 1; }
+chroot /mnt/fire/sqlserver_2025_adventureworks/mnt /usr/local/bin/sqlcmd --version || { echo "ABORT: the rootfs has no working sqlcmd"; exit 1; }
 
 # replace docker's bind-mounted network identity with the guest's offline one
 printf '127.0.0.1 localhost fiddle\n::1 localhost\n' > /mnt/fire/sqlserver_2025_adventureworks/mnt/etc/hosts
@@ -660,6 +790,10 @@ rm -rf /awdata /instawdb.sql
 echo "FIDDLE-DB-STATE-RC=$?" > /dev/console
 /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P Fiddle2b3E4f5A6b7c8D -C -h -1 -W \
   -Q "set nocount on; select 'AW-DDLTRIGGER='+convert(varchar,is_disabled) from AdventureWorks.sys.triggers where parent_class = 0 and name = 'ddlDatabaseTriggerLog'" > /dev/console 2>&1
+# sa's password becomes `fiddle`, short enough for a python batch's own connection string.
+# The policy refuses it, hence check_policy off; the older versions keep the long one.
+/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P Fiddle2b3E4f5A6b7c8D -C -b -Q "alter login sa with password = 'fiddle', check_policy = off" > /dev/console 2>&1
+echo "FIDDLE-SA-RC=$?" > /dev/console
 sync
 echo FIDDLE-INIT-DONE > /dev/console
 reboot -ff
@@ -679,6 +813,22 @@ grep -a 'AW-ROWS=121317,19972,20' $L || { echo 'INIT FAILED: AdventureWorks row 
 grep -a 'AW-ENCODING=225,7' $L       || { echo 'INIT FAILED: AdventureWorks loaded with the wrong encoding (see amendment 8)'; exit 1; }
 grep -a 'AW-DDLTRIGGER=1' $L         || { echo 'INIT FAILED: ddlDatabaseTriggerLog still armed - DDL fiddles will emit a spurious status fence'; exit 1; }
 grep -a 'FIDDLE-DB-STATE-RC=0' /tmp/fc-init-sqlserver_2025_adventureworks.log  # ...with snapshot isolation and a master key
+# without the alter the ceremony's ping never succeeds and the build hangs: stop here instead
+grep -a 'FIDDLE-SA-RC=0' $L || { echo "ABORT: sa's password was not changed to fiddle"; exit 1; }
+
+# ---- copy the loaded system to an image sized for the headroom target ----
+# not resize2fs: it refuses to go below about 4G here
+mv /mnt/fire/sqlserver_2025_adventureworks/rootfs.ext4 /mnt/fire/sqlserver_2025_adventureworks/load.ext4
+# 2380M: moves the headroom gate below 1:1
+dd if=/dev/zero bs=1M count=2380 > /mnt/fire/sqlserver_2025_adventureworks/rootfs.ext4
+mkfs.ext4 -m 0 /mnt/fire/sqlserver_2025_adventureworks/rootfs.ext4
+mkdir /mnt/fire/sqlserver_2025_adventureworks/load
+mount -o loop /mnt/fire/sqlserver_2025_adventureworks/load.ext4 /mnt/fire/sqlserver_2025_adventureworks/load
+mount -o loop /mnt/fire/sqlserver_2025_adventureworks/rootfs.ext4 /mnt/fire/sqlserver_2025_adventureworks/mnt
+cp -a /mnt/fire/sqlserver_2025_adventureworks/load/. /mnt/fire/sqlserver_2025_adventureworks/mnt/ || { echo "ABORT: the loaded system did not copy"; exit 1; }
+umount /mnt/fire/sqlserver_2025_adventureworks/load /mnt/fire/sqlserver_2025_adventureworks/mnt
+rmdir /mnt/fire/sqlserver_2025_adventureworks/load
+rm /mnt/fire/sqlserver_2025_adventureworks/load.ext4
 
 # ---- real fiddle.sh, then snapshot ceremony ----
 # any edit to fiddle.sh or /opt/fiddle-app invalidates the snapshot: re-run the ceremony
@@ -696,6 +846,16 @@ echo "CLOCK-AGED to $(date -u +%s)" > /dev/console
 runuser -u mssql -- /opt/mssql/bin/sqlservr > /dev/console 2>&1 &
 until /usr/bin/dotnet /opt/fiddle-app/fiddle.dll ping ; do sleep 0.2 ; done
 echo SQLSERVR-WARM > /dev/console
+# warm-up: pages python, pyodbc and sqlcmd into the snapshot. The runner's own newid() draw
+# here is safe only because /reseedrng re-keys CNG on every restore.
+cat > /tmp/batches.json <<'JSON'
+[["import pyodbc\nprint(pyodbc.connect('DSN=fiddle;UID=sa;PWD=fiddle').execute('select 1').fetchone()[0])","python"],
+ ["select 'sqlcmd-warm'","sqlcmd"]]
+JSON
+/usr/bin/dotnet /opt/fiddle-app/fiddle.dll > /dev/console 2>&1
+# printf, not echo: dash's echo expands the JSON's \n and breaks the line the ceremony greps
+printf '%s\n' "warm-up: $(cat /tmp/output.json)" > /dev/console
+rm -f /tmp/batches.json /tmp/output.json /tmp/batch1.py /tmp/batch2.sql
 # records the CNG bases, and fails the ceremony if a CU moved the table
 /reseedrng --scan /cngbases > /dev/console 2>&1
 sync
@@ -709,8 +869,6 @@ reboot -ff
 EOF
 chmod 700 /mnt/fire/sqlserver_2025_adventureworks/mnt/fiddle.sh
 umount /mnt/fire/sqlserver_2025_adventureworks/mnt
-# read the headroom after the umount: before it the superblock still shows the empty image
-dumpe2fs -h /mnt/fire/sqlserver_2025_adventureworks/rootfs.ext4 2>/dev/null | grep -E 'Block count|Free blocks|Block size|Reserved block count'
 
 # ---- ceremony, screened ----
 # a ceremony can capture an image prone to the sosschedmon.cpp:219 hang. Screen through
@@ -735,6 +893,8 @@ grep -a SQLSERVR-WARM /tmp/fc-snap-sqlserver_2025_adventureworks.log       # mus
 grep -a 'Kernel command line' /tmp/fc-snap-sqlserver_2025_adventureworks.log | grep -a no-kvmapf   # must match
 grep -a 'Unknown kernel command line parameters' /tmp/fc-snap-sqlserver_2025_adventureworks.log    # must NOT match
 grep -a CLOCK-AGED /tmp/fc-snap-sqlserver_2025_adventureworks.log          # randomness lever 1 ran
+grep -a 'warm-up: .*\\n1\\n' /tmp/fc-snap-sqlserver_2025_adventureworks.log   # a python batch reached the engine through the DSN
+grep -a 'warm-up: .*\\u0060\\u0060\\u0060\\n *\\n-*\\nsqlcmd-warm' /tmp/fc-snap-sqlserver_2025_adventureworks.log   # ...and a sqlcmd batch, with nothing above its result
 grep -a 'RESEEDRNG: .* states re-keyed' /tmp/fc-snap-sqlserver_2025_adventureworks.log   # lever 2's layout still matches
 grep -a 'RESEEDRNG: .* 0 states re-keyed' /tmp/fc-snap-sqlserver_2025_adventureworks.log && echo 'CEREMONY FAILED: CNG layout no longer matches'
 
@@ -754,8 +914,65 @@ echo '        clones the failing screen fiddles leaked, which would block the re
 done
 [ "$screen_bad" = 0 ] || echo 'SCREEN FAILED: 4 prone images in a row - do NOT ship this build'
 
+gate=$(mktemp -d)
+if ! mount -o loop,ro,norecovery /mnt/fire/sqlserver_2025_adventureworks/rootfs.ext4 "$gate"; then
+  echo "ABORT: could not mount the rootfs to measure its headroom"
+  exit 1
+fi
+free=$(df -m "$gate" | awk 'NR==2 {print $4}')
+umount "$gate"; rmdir "$gate"
+echo "rootfs headroom AFTER the ceremony: ${free}M free"
+case "$free" in ''|*[!0-9]*)
+  echo "ABORT: could not read the free space"; exit 1;;
+esac
+if [ "$free" -lt 50 ] || [ "$free" -gt 100 ]; then
+  echo "ABORT: headroom ${free}M outside 50-100M - re-derive the dd count="
+  exit 1
+fi
 
 out=$(echo '["select @@version"]' | /mnt/fire/sqlserver_2025_adventureworks/run.sh) || true
 printf '%s\n' "$out"
 # run.sh has no meaningful exit status: assert on the body
 [ -n "$out" ] || { echo "ABORT: verification fiddle returned an empty body"; exit 1; }
+
+cat > /tmp/sqlserver_2025_adventureworks-langcheck.json <<'JSON'
+["select 42 x into t",
+ ["import pyodbc\nc = pyodbc.connect('DSN=fiddle;UID=sa;PWD=fiddle')\nprint('py-sees:' + str(c.execute('select x from t').fetchone()[0]))","python"],
+ ["import pyodbc\nc = pyodbc.connect('DSN=fiddle;UID=sa;PWD=fiddle')\nc.execute('insert t values (1)')\nc.commit()","python"],
+ ["import pyodbc\nc = pyodbc.connect('DSN=fiddle;UID=sa;PWD=fiddle')\nc.execute('insert t values (2)')","python"],
+ "select x from t order by x",
+ ["select 'sqlcmd-sees:' + cast(sum(x) as varchar(9)) from t\ngo\ninsert t values (100)","sqlcmd"],
+ "select sum(x) s from t",
+ ["exit(select 4)","sqlcmd"],
+ ["import pyodbc\nc = pyodbc.connect('DSN=fiddle;UID=sa;PWD=fiddle')\nprint('py-people:' + str(c.execute('select count(*) from Person.Person').fetchone()[0]))","python"],
+ ["console.log(1)","node"],
+ ["import sys\nsys.exit(3)","python"]]
+JSON
+lang=$(/mnt/fire/sqlserver_2025_adventureworks/run.sh < /tmp/sqlserver_2025_adventureworks-langcheck.json) || true
+printf '%s\n' "$lang"
+case $lang in *py-sees:42*) ;;
+  *) echo "ABORT: the python batch did not read the engine"; exit 1 ;;
+esac
+case $lang in *py-people:19972*) ;;
+  *) echo "ABORT: the python batch did not read AdventureWorks"; exit 1 ;;
+esac
+case $lang in *"| 1 |"*"| 42 |"*) ;;
+  *) echo "ABORT: a committed python insert was not visible to the next SQL batch"; exit 1 ;;
+esac
+case $lang in *"| 2 |"*) echo "ABORT: an uncommitted python insert leaked into the next SQL batch"; exit 1 ;;
+esac
+case $lang in *"unknown language: node"*) ;;
+  *) echo "ABORT: an unspoken language was not fenced"; exit 1 ;;
+esac
+case $lang in *"exited with status 3"*) ;;
+  *) echo "ABORT: a non-zero exit was not reported"; exit 1 ;;
+esac
+case $lang in *sqlcmd-sees:43*) ;;
+  *) echo "ABORT: the sqlcmd batch did not read the engine"; exit 1 ;;
+esac
+case $lang in *"| 143 |"*) ;;
+  *) echo "ABORT: sqlcmd's insert after go was not visible to the next SQL batch"; exit 1 ;;
+esac
+case $lang in *"exited with status 4"*) ;;
+  *) echo "ABORT: sqlcmd's exit status was not reported"; exit 1 ;;
+esac

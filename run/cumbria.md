@@ -116,6 +116,7 @@ zfs create -o compression=lz4 -o atime=off tank/fire
 # firecracker
 ```sh
 apt install -y --no-install-recommends docker.io
+echo 'options kvm_intel nested=0' > /etc/modprobe.d/kvm-nested.conf
 
 t=$(mktemp -d) && cd $t
 curl -fsSLO https://github.com/firecracker-microvm/firecracker/releases/download/v1.13.2/firecracker-v1.13.2-x86_64.tgz

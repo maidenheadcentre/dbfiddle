@@ -29,7 +29,8 @@ Batches hidden in the UI are included. Without the header you get the interactiv
     ["create table t (id int);", "insert into t values (1);", "select * from t;"]
 
 Each array element is one batch. Batches run in order against the same fresh
-database, so later ones see whatever earlier ones created.
+database, so later ones see whatever earlier ones created. At most 1000 batches
+and 1 MB of SQL in total.
 
 Responds \`200\` with the new fiddle's code as plain text — the fiddle is then at
 \`${origin}/{code}\`, which you can read as markdown using the header above.

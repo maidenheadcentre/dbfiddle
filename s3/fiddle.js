@@ -319,6 +319,9 @@
     if(remove.length === editors.length) return;
     remove.forEach(e => e.click());
 
+    if(editors.length > 1000) return alert('Max 1000 batches');
+    if(new Blob(editors.map(e => e.state.doc.toString())).size > 1024*1024) return alert('Max input size exceeded');
+
     const batches = [];
     const langs = [];
     const lines = document.querySelectorAll('.line');

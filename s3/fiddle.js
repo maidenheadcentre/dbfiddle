@@ -342,7 +342,7 @@
     runButton.classList.add('running');
 
     let aborted = false;
-    let failure = 'The run did not complete. Please try again later.';
+    let failure = 'Run failed';
 
     try {
 
@@ -363,9 +363,7 @@
       });
 
       if (response.status !== 200) {
-        // only a dbfiddle-marked body is meant for a user; API Gateway's is not
-        const why = await response.json().catch(() => null);
-        if (why?.dbfiddle) failure = why.message;
+        failure = (await response.json().catch(() => null))?.message ?? failure;
         throw new Error(failure);
       }
 

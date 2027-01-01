@@ -27,6 +27,8 @@ export const handler = async (event) => {
     const response = await fetch(url, { method: "POST", body: event.body, headers });
     if(!response.ok) return failed(response.status);
     const result = await response.json();
+    if(result.some(o => Buffer.byteLength(String(o)) > 1024*1024)) return failed(413);
+    if([...batches,...result].reduce((n,s) => n + Buffer.byteLength(String(s)), 0) > 2000*1024) return failed(413, 'Max fiddle size exceeded');
     const [[data]] = await sql`
       with b as (select ${event.body}::text::jsonb j)
          , elems as (select el, ord from b, jsonb_array_elements(b.j) with ordinality t(el, ord))

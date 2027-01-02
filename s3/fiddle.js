@@ -276,7 +276,12 @@
     if(th.textContent === 'Microsoft SQL Server 2005 XML Showplan'){
       const div = document.createElement('div');
       table.after(div);
-      QP.showPlan(div, table.querySelector('td').textContent, false);
+      try {
+        QP.showPlan(div, table.querySelector('td').textContent, false);
+      } catch (e) {
+        console.error(e);
+        div.remove();
+      }
     }
   }
 
